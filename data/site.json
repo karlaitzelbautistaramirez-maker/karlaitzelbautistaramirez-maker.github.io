@@ -34,6 +34,11 @@
   "forms": {
     "formspree_id": "xyewbkab"
   },
+  "database": {
+    "_comentario": "Supabase (PostgreSQL). La llave anon es pública por diseño: la seguridad está en RLS y en las funciones de database/eke-supabase.sql. Nunca poner aquí la llave service_role.",
+    "url": "https://zpuctmkihrekfslyfffd.supabase.co",
+    "anon_key": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpwdWN0bWtpaHJla2ZzbHlmZmZkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU3MjM1MTksImV4cCI6MjExMTI5OTUxOX0.ltaYlHW4U33fRIy7Ynw7z7J_tBK4F63gaFEOEYt9x9o"
+  },
   "video": {
     "file": "eke-enchiladas-de-huejutla",
     "youtube_id": "",
