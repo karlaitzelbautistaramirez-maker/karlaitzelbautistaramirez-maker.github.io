@@ -799,6 +799,7 @@ def build_catalog_js() -> None:
         "shipping": SITE["shipping"],
         "whatsapp": SITE["whatsapp"],
         "formspree": SITE["forms"]["formspree_id"],
+        "db": {"url": SITE["database"]["url"], "key": SITE["database"]["anon_key"]} if SITE.get("database") else None,
         "build": BUILD_ID,
     }
     out = DIST / "assets" / "js" / "catalog.js"

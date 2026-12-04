@@ -29,6 +29,36 @@
     set: function (k, v) { try { localStorage.setItem('eke_' + k, JSON.stringify(v)); } catch (e) { /* almacenamiento no disponible */ } }
   };
 
+  /* ------------------------------------------------------------ base de datos (Supabase / PostgreSQL)
+     Pedidos, tickets, boletín e inventario compartido. Solo se usa la llave pública
+     "anon"; la seguridad está en la base de datos (RLS y funciones). Si la base de
+     datos no responde, la tienda sigue funcionando con el almacenamiento local. */
+  var DB = CAT.db && CAT.db.url && CAT.db.key ? CAT.db : null;
+  var BUSINESS_ERROR = /^(SIN_EXISTENCIA|PEDIDO_INVALIDO|TICKET_INVALIDO|CORREO_INVALIDO)/;
+  function dbFetch(path, opts) {
+    opts = opts || {};
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 8000) : null;
+    return fetch(DB.url + '/rest/v1/' + path, {
+      method: opts.method || 'GET',
+      headers: { apikey: DB.key, Authorization: 'Bearer ' + DB.key, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      clearTimeout(timer);
+      return r.json().catch(function () { return null; }).then(function (data) {
+        if (r.ok) return data;
+        var err = new Error((data && data.message) || ('HTTP ' + r.status));
+        err.business = BUSINESS_ERROR.test(err.message);
+        throw err;
+      });
+    }, function (e) { clearTimeout(timer); e.business = false; throw e; });
+  }
+  function rpc(fn, args) {
+    if (!DB) { var e = new Error('Sin base de datos configurada'); e.business = false; return Promise.reject(e); }
+    return dbFetch('rpc/' + fn, { method: 'POST', body: args });
+  }
+
   /* ------------------------------------------------------------ analítica (GA4) */
   function track(name, data) {
     data = data || {};
@@ -53,7 +83,20 @@
 
   /* ------------------------------------------------------------ inventario */
   function sold() { return store.get('sold', {}); }
-  function available(slug) { return P[slug] ? Math.max(0, P[slug].stock - (sold()[slug] || 0)) : 0; }
+  var REMOTE_STOCK = null; // existencias compartidas desde la base de datos
+  function available(slug) {
+    if (!P[slug]) return 0;
+    if (REMOTE_STOCK && REMOTE_STOCK.hasOwnProperty(slug)) return Math.max(0, REMOTE_STOCK[slug]);
+    return Math.max(0, P[slug].stock - (sold()[slug] || 0));
+  }
+  function loadRemoteStock() {
+    if (!DB) return;
+    dbFetch('productos?select=slug,existencias').then(function (rows) {
+      REMOTE_STOCK = {};
+      (rows || []).forEach(function (r) { REMOTE_STOCK[r.slug] = r.existencias; });
+      renderStock();
+    }).catch(function () { /* sin conexión: se usa el inventario local */ });
+  }
   function renderStock() {
     $$('[data-stock-for]').forEach(function (el) {
       var slug = el.getAttribute('data-stock-for');
@@ -444,10 +487,39 @@
       var btn = $('#pay-btn');
       btn.disabled = true;
       btn.textContent = 'Procesando pago de prueba…';
-      setTimeout(function () {
+
+      // Sin base de datos (o sin conexión): el inventario se descuenta en este navegador.
+      function saveLocal() {
         var s2 = sold();
         cart.forEach(function (i) { s2[i.slug] = (s2[i.slug] || 0) + i.qty; });
         store.set('sold', s2);
+        order.sync = 'local';
+        finish();
+      }
+      if (!DB) { setTimeout(saveLocal, 1200); return; }
+      rpc('crear_pedido', { p: {
+        productos: cart.map(function (i) { return { slug: i.slug, cantidad: i.qty }; }),
+        envio: data.shipping, pago: data.payment, cliente: order.customer
+      } }).then(function (r) {
+        // La base de datos asigna el folio y recalcula precios, envío y total.
+        order.id = r.folio;
+        order.items = r.productos.map(function (i) { return { slug: i.slug, name: i.nombre, price: Number(i.precio), qty: i.cantidad }; });
+        order.subtotal = Number(r.subtotal);
+        order.shipping = { id: r.envio.id, label: r.envio.label, cost: Number(r.envio.cost) };
+        order.total = Number(r.total);
+        order.sync = 'db';
+        finish();
+      }).catch(function (err) {
+        if (!err.business) { saveLocal(); return; }
+        btn.disabled = false;
+        btn.innerHTML = icon('shield') + ' Pagar ' + fmt(t.total);
+        msg.className = 'form-msg err';
+        var out = /^SIN_EXISTENCIA:(.+)/.exec(err.message);
+        msg.textContent = out && P[out[1]] ? 'Ya no hay suficiente existencia de ' + P[out[1]].name + '. Ajusta tu carrito.' : err.message.replace(/^[A-Z_]+:\s*/, '');
+        loadRemoteStock();
+      });
+
+      function finish() {
         var orders = store.get('orders', []);
         orders.unshift(order);
         store.set('orders', orders);
@@ -457,7 +529,7 @@
         sendForm('Nuevo pedido ' + order.id, { pedido: order.id, total: fmt(order.total), cliente: order.customer, productos: order.items, entrega: order.shipping.label, pago: order.payment }).then(function () {
           location.href = url('/pedido-confirmado/') + '?id=' + encodeURIComponent(order.id);
         });
-      }, 1200);
+      }
     });
   }
 
@@ -509,13 +581,33 @@
     var form = $('[data-track-form]');
     if (!form) return;
     var out = $('#track-root');
-    function lookup(id) {
-      id = id.trim();
+    function showLocal(id) {
       var o = findOrder(id), t = findTicket(id);
       if (o) out.innerHTML = orderSummary(o);
       else if (t) out.innerHTML = ticketSummary(t);
-      else out.innerHTML = '<p class="notice">' + icon('help') + '<span>No encontramos el folio <strong>' + esc(id) + '</strong> en este dispositivo. Si hiciste tu pedido desde otro equipo, <a href="' + url('/ayuda/') + '">abre un ticket</a> o escríbenos por WhatsApp.</span></p>';
-      track('order_tracking', { found: !!(o || t) });
+      else out.innerHTML = '<p class="notice">' + icon('help') + '<span>No encontramos el folio <strong>' + esc(id) + '</strong>. Revisa que esté bien escrito; si el problema sigue, <a href="' + url('/ayuda/') + '">abre un ticket</a> o escríbenos por WhatsApp.</span></p>';
+      track('order_tracking', { found: !!(o || t), source: 'local' });
+    }
+    function lookup(id) {
+      id = id.trim();
+      if (!DB) { showLocal(id); return; }
+      // Primero la base de datos: tiene el estado actualizado y los folios de cualquier dispositivo.
+      out.innerHTML = '<p class="small">Buscando el folio…</p>';
+      rpc('consultar_folio', { p_folio: id }).then(function (r) {
+        if (r && r.clase === 'pedido') {
+          out.innerHTML = orderSummary({
+            id: r.folio, date: r.fecha, status: r.estado, payment: r.pago, total: Number(r.total),
+            shipping: { label: r.envio.label, cost: Number(r.envio.cost) },
+            items: r.productos.map(function (i) { return { name: i.nombre, price: Number(i.precio), qty: i.cantidad }; })
+          });
+        } else if (r && r.clase === 'ticket') {
+          out.innerHTML = ticketSummary({
+            id: r.folio, date: r.fecha, estado: r.estado, asunto: r.asunto, tipo: r.tipo, categoria: r.categoria,
+            prioridad: r.prioridad, prioridadNombre: SLA[r.prioridad].nombre, sla: SLA[r.prioridad]
+          });
+        } else { showLocal(id); return; }
+        track('order_tracking', { found: true, source: 'db' });
+      }).catch(function () { showLocal(id); });
     }
     form.addEventListener('submit', function (e) { e.preventDefault(); lookup(form.folio.value); });
     var f = params().get('folio');
@@ -568,16 +660,30 @@
         nombre: form.nombre.value.trim(), email: form.email.value.trim(), pedido: form.pedido.value.trim(),
         asunto: form.asunto.value.trim(), descripcion: form.descripcion.value.trim(), estado: 1
       };
-      var list = store.get('tickets', []);
-      list.unshift(t);
-      store.set('tickets', list);
-      track('generate_lead', { method: 'helpdesk', ticket_type: t.tipo, ticket_category: t.categoria, priority: p });
-      sendForm('[' + p + '] ' + t.tipo + ': ' + t.asunto + ' (' + t.id + ')', t).then(function (sent) {
-        msg.className = 'form-msg ok';
-        msg.innerHTML = icon('check') + ' Ticket registrado con folio <strong>' + t.id + '</strong> (prioridad ' + p + '). ' +
-          (sent ? 'Te enviamos la confirmación por correo. ' : '') +
-          '<a href="' + url('/seguimiento/') + '?folio=' + t.id + '">Consultar estado</a>';
-        form.asunto.value = ''; form.descripcion.value = '';
+      function save() {
+        var list = store.get('tickets', []);
+        list.unshift(t);
+        store.set('tickets', list);
+        track('generate_lead', { method: 'helpdesk', ticket_type: t.tipo, ticket_category: t.categoria, priority: p });
+        sendForm('[' + p + '] ' + t.tipo + ': ' + t.asunto + ' (' + t.id + ')', t).then(function (sent) {
+          msg.className = 'form-msg ok';
+          msg.innerHTML = icon('check') + ' Ticket registrado con folio <strong>' + t.id + '</strong> (prioridad ' + p + '). ' +
+            (sent ? 'Te enviamos la confirmación por correo. ' : '') +
+            '<a href="' + url('/seguimiento/') + '?folio=' + t.id + '">Consultar estado</a>';
+          form.asunto.value = ''; form.descripcion.value = '';
+        });
+      }
+      if (!DB) { t.sync = 'local'; save(); return; }
+      msg.className = 'form-msg';
+      msg.textContent = 'Registrando ticket…';
+      rpc('crear_ticket', { t: {
+        tipo: t.tipo, categoria: t.categoria, impacto: t.impacto, urgencia: t.urgencia,
+        nombre: t.nombre, correo: t.email, pedido: t.pedido, asunto: t.asunto, descripcion: t.descripcion
+      } }).then(function (r) {
+        t.id = r.folio; t.sync = 'db'; save();
+      }).catch(function (err) {
+        if (err.business) { msg.className = 'form-msg err'; msg.textContent = err.message.replace(/^[A-Z_]+:\s*/, ''); return; }
+        t.sync = 'local'; save();
       });
     });
   }
@@ -673,6 +779,7 @@
         var list = store.get('newsletter', []);
         if (list.indexOf(email) < 0) list.push(email);
         store.set('newsletter', list);
+        rpc('suscribir', { p_correo: email }).catch(function () { /* se conserva la copia local */ });
         track('generate_lead', { method: 'newsletter' });
         sendForm('Nueva suscripción al boletín', { email: email }).then(function () {
           form.innerHTML = '<p>' + icon('check') + ' ¡Listo! Te suscribiste con <strong>' + esc(email) + '</strong>.</p>';
@@ -762,6 +869,7 @@
     initNewsletter();
     initStatus();
     renderStock();
+    loadRemoteStock();
     renderFavs();
     $$('video[data-video-title]').forEach(function (v) {
       var started = false;
